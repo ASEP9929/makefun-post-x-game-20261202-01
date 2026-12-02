@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Starfall Catch — a tiny browser game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #07070f; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center;
+         font-family: "Segoe UI", system-ui, sans-serif; }
+  #wrap { position: relative; width: min(96vw, 960px); }
+  canvas { display: block; width: 100%; border-radius: 12px;
+           box-shadow: 0 0 60px rgba(90, 200, 255, 0.25); cursor: none; }
+  #hint { color: #8a8fa8; text-align: center; font-size: 13px; margin-top: 10px; }
+  #hint b { color: #ffd75e; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+  <div id="hint">Move with mouse or <b>&larr; &rarr;</b> keys &mdash; catch <b>gold stars +10</b>,
+  purple stars <b>+25</b>, dodge <b>red meteors</b>! 60 seconds, 3 lives.</div>
+</div>
+<script>
+"use strict";
+// STARFALL CATCH — one prompt:
+// "Build a tiny browser game: catch falling stars with a glowing ring,
+//  dodge red meteors, 60 seconds, score counter."
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 960, H = 540, GROUND = 486, GAME_LEN = 60;
+
+// Small seeded RNG so the demo run is reproducible (?auto=1).
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(1337);
+const auto = new URLSearchParams(location.search).has("auto");
+
+const state = {
+  score: 0, lives: 3, timeLeft: GAME_LEN,
+  running: false, over: false, shake: 0,
+  catcherX: W / 2, targetX: W / 2, keys: {},
+  objects: [], spawnT: 0, elapsed: 0, flash: null,
+};
+
+// Twinkling background stars, fixed by the same seed.
+const bgStars = [];
+for (let i = 0; i < 90; i++) {
+  bgStars.push({ x: rng() * W, y: rng() * H * 0.8, r: 0.6 + rng() * 1.6,
+                 p: rng() * Math.PI * 2, s: 0.5 + rng() * 2 });
+}
+
+function spawnObject() {
+  const r = rng();
+  const kind = r < 0.68 ? "star" : r < 0.88 ? "meteor" : "bonus";
+  const speed = kind === "star" ? 150 + rng() * 70
+              : kind === "meteor" ? 170 + rng() * 80
+              : 130 + rng() * 40;
+  state.objects.push({
+    kind, x: 40 + rng() * (W - 80), y: -24,
+    speed, rot: rng() * Math.PI * 2, spin: (rng() - 0.5) * 2.4,
+  });
+}
+
+function startGame() {
+  state.score = 0; state.lives = 3; state.timeLeft = GAME_LEN;
+  state.objects = []; state.spawnT = 0; state.elapsed = 0;
+  state.running = true; state.over = false; state.flash = null;
+}
+
+function drawStar(x, y, r, rot, color) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    const a = (i * Math.PI) / 5 - Math.PI / 2;
+    ctx[i === 0 ? "moveTo" : "lineTo"](Math.cos(a) * rad, Math.sin(a) * rad);
+  }
+  ctx.closePath();
+  ctx.shadowColor = color; ctx.shadowBlur = 18;
+  ctx.fillStyle = color; ctx.fill();
+  ctx.restore();
+}
+
+function drawMeteor(o) {
+  ctx.save();
+  ctx.translate(o.x, o.y);
+  const grad = ctx.createLinearGradient(0, -34, 0, 10);
+  grad.addColorStop(0, "rgba(255,80,80,0)");
+  grad.addColorStop(1, "rgba(255,80,80,0.7)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(-7, -34, 14, 40);
+  ctx.beginPath(); ctx.arc(0, 0, 15, 0, Math.PI * 2);
+  ctx.shadowColor = "#ff4040"; ctx.shadowBlur = 20;
+  ctx.fillStyle = "#ff5252"; ctx.fill();
+  ctx.fillStyle = "#ffb0a0";
+  ctx.beginPath(); ctx.arc(-4, -5, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawCatcher() {
+  const x = state.catcherX, y = GROUND;
+  ctx.save();
+  ctx.shadowColor = "#39d5ff"; ctx.shadowBlur = 24;
+  ctx.strokeStyle = "#7fe7ff"; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.arc(x, y, 42, Math.PI, 0); ctx.stroke();
+  ctx.strokeStyle = "#39d5ff"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(x, y, 30, Math.PI, 0); ctx.stroke();
+  ctx.fillStyle = "#bdf3ff";
+  ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.save();
+  ctx.textBaseline = "top";
+  ctx.font = "bold 26px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillStyle = "#ffd75e";
+  ctx.fillText("SCORE " + state.score, 20, 16);
+  ctx.fillStyle = "#8a8fa8";
+  ctx.fillText("TIME " + Math.max(0, Math.ceil(state.timeLeft)), W - 170, 16);
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < state.lives ? "#ff5d7a" : "rgba(255,93,122,0.2)";
+    const hx = W / 2 - 40 + i * 34, hy = 26;
+    ctx.beginPath();
+    ctx.arc(hx - 6, hy, 7, 0, Math.PI * 2);
+    ctx.arc(hx + 6, hy, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(hx - 12, hy + 2); ctx.lineTo(hx + 12, hy + 2); ctx.lineTo(hx, hy + 14);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawCenter(text, sub, color) {
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.fillStyle = color;
+  ctx.font = "bold 52px 'Segoe UI', system-ui, sans-serif";
+  ctx.shadowColor = color; ctx.shadowBlur = 26;
+  ctx.fillText(text, W / 2, H / 2 - 60);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#cfd3e6";
+  ctx.font = "22px 'Segoe UI', system-ui, sans-serif";
+  ctx.fillText(sub, W / 2, H / 2 + 8);
+  ctx.restore();
+}
+
+function update(dt) {
+  state.elapsed += dt;
+  if (state.running) {
+    state.timeLeft -= dt;
+    state.spawnT += dt;
+    if (state.spawnT >= 0.55) { state.spawnT -= 0.55; spawnObject(); }
+    if (state.timeLeft <= 0) {
+      state.timeLeft = 0; state.running = false; state.over = true;
+    }
+  }
+  // Catcher movement: keys, mouse, or auto-pilot in ?auto=1 demo mode.
+  if (auto && state.running) {
+    let target = null, bestY = -1;
+    for (const o of state.objects) {
+      if (o.kind === "star" && o.y > bestY) { bestY = o.y; target = o.x; }
+    }
+    let meteorNear = null;
+    for (const o of state.objects) {
+      if (o.kind === "meteor" && o.y > 380 && Math.abs(o.x - state.catcherX) < 80) {
+        meteorNear = o.x;
+      }
+    }
+    if (meteorNear !== null) {
+      state.targetX = meteorNear < state.catcherX
+        ? state.catcherX + 140 : state.catcherX - 140;
+    } else if (target !== null) {
+      state.targetX = target;
+    }
+    const d = state.targetX - state.catcherX;
+    state.catcherX += Math.max(-520 * dt, Math.min(520 * dt, d));
+  } else {
+    if (state.keys["ArrowLeft"]) state.catcherX -= 520 * dt;
+    if (state.keys["ArrowRight"]) state.catcherX += 520 * dt;
+    state.catcherX = Math.max(50, Math.min(W - 50, state.catcherX));
+  }
+  state.catcherX = Math.max(50, Math.min(W - 50, state.catcherX));
+
+  for (let i = state.objects.length - 1; i >= 0; i--) {
+    const o = state.objects[i];
+    o.y += o.speed * dt;
+    o.rot += o.spin * dt;
+    if (state.running && o.y >= GROUND - 14) {
+      if (Math.abs(o.x - state.catcherX) <= 62) {
+        if (o.kind === "star") { state.score += 10; state.flash = { t: 0, msg: "+10" }; }
+        if (o.kind === "bonus") { state.score += 25; state.flash = { t: 0, msg: "+25" }; }
+        if (o.kind === "meteor") {
+          state.lives -= 1; state.shake = 0.35;
+          state.flash = { t: 0, msg: "OUCH!" };
+          if (state.lives <= 0) { state.running = false; state.over = true; }
+        }
+        state.objects.splice(i, 1);
+        continue;
+      }
+    }
+    if (o.y > H + 30) state.objects.splice(i, 1);
+  }
+  if (state.flash) { state.flash.t += dt; if (state.flash.t > 0.7) state.flash = null; }
+  if (state.shake > 0) state.shake -= dt;
+}
+
+function render(now) {
+  ctx.save();
+  if (state.shake > 0) {
+    ctx.translate((rng() - 0.5) * 10, (rng() - 0.5) * 10);
+  }
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#0a0a24"); bg.addColorStop(0.6, "#120a33");
+  bg.addColorStop(1, "#1c0f3d");
+  ctx.fillStyle = bg; ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  const t = now / 1000;
+  for (const s of bgStars) {
+    ctx.globalAlpha = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(t * s.s + s.p));
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Moon.
+  ctx.save();
+  ctx.shadowColor = "#ffe9a8"; ctx.shadowBlur = 30;
+  ctx.fillStyle = "#ffe9a8";
+  ctx.beginPath(); ctx.arc(830, 84, 34, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  for (const o of state.objects) {
+    if (o.kind === "star") drawStar(o.x, o.y, 15, o.rot, "#ffd75e");
+    else if (o.kind === "bonus") drawStar(o.x, o.y, 17, o.rot, "#c77dff");
+    else drawMeteor(o);
+  }
+
+  // Ground glow line.
+  ctx.save();
+  ctx.strokeStyle = "rgba(127,231,255,0.35)"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, GROUND + 46); ctx.lineTo(W, GROUND + 46); ctx.stroke();
+  ctx.restore();
+
+  drawCatcher();
+  drawHUD();
+
+  if (state.flash) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, 1 - state.flash.t / 0.7);
+    ctx.textAlign = "center";
+    ctx.font = "bold 30px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillStyle = state.flash.msg === "OUCH!" ? "#ff5d7a" : "#ffd75e";
+    ctx.fillText(state.flash.msg, state.catcherX, GROUND - 70);
+    ctx.restore();
+  }
+
+  if (!state.running && !state.over) {
+    drawCenter("STARFALL CATCH", "Click or press SPACE to play — catch stars, dodge meteors!", "#7fe7ff");
+  }
+  if (state.over) {
+    drawCenter(state.lives <= 0 ? "GAME OVER" : "TIME UP!",
+      "Final score: " + state.score + "  —  press R to play again", "#ffd75e");
+  }
+  ctx.restore();
+}
+
+cv.addEventListener("mousemove", (e) => {
+  const r = cv.getBoundingClientRect();
+  state.catcherX = ((e.clientX - r.left) / r.width) * W;
+  state.targetX = state.catcherX;
+});
+cv.addEventListener("mousedown", () => { if (!state.running) startGame(); });
+window.addEventListener("keydown", (e) => {
+  state.keys[e.key] = true;
+  if (e.key === " " && !state.running) { e.preventDefault(); startGame(); }
+  if ((e.key === "r" || e.key === "R") && state.over) startGame();
+});
+window.addEventListener("keyup", (e) => { state.keys[e.key] = false; });
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render(now);
+  requestAnimationFrame(loop);
+}
+if (auto) startGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
